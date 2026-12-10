@@ -5,4 +5,13 @@
     <sys:String x:Key="GameManagement_ConfirmationTitle">Confirmação</sys:String>
     <sys:String x:Key="GameManagement_ConfirmationMessage">Deseja realmente desinstalar este jogo?</sys:String>
     <sys:String x:Key="GameManagement_ConfirmationMessages">Deseja realmente desinstalar {0} jogo(s)?</sys:String>
+    <sys:String x:Key="GameManagement_DeleteFull">[DESINSTALAR JOGO] Apagar toda a pasta de instalação: {0}</sys:String>
+    <sys:String x:Key="GameManagement_DeleteAction">[APAGAR AÇÃO] {0} -&gt; pasta: {1}</sys:String>
+    <sys:String x:Key="GameManagement_ConfirmSingleTarget">Apagar o seguinte de '{0}'?&#10;&#10;{1}</sys:String>
+    <sys:String x:Key="GameManagement_SelectTargetTitle">Escolha o que apagar</sys:String>
+    <sys:String x:Key="GameManagement_SelectTarget">Escolha o elemento de '{0}' a apagar:</sys:String>
+    <sys:String x:Key="GameManagement_ProgressTitle">Desinstalando {0} jogo(s)</sys:String>
+    <sys:String x:Key="GameManagement_ProgressText">Desinstalando {0}</sys:String>
+    <sys:String x:Key="GameManagement_Failed">Não foi possível apagar alguns itens:</sys:String>
+    <sys:String x:Key="GameManagement_DisabledTag">[DESATIVADO]</sys:String>
 </ResourceDictionary>

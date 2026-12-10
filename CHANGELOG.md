@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.7.0
+
+- select the next game after a full uninstall
+- delete a single game action folder and disable only that action
+- run the Installation Status Updater scan after a full uninstall
+- delete read-only files and protect shared or system folders
+
 ## 2.6.0
 
 - add confirmation to game uninstallation

@@ -5,4 +5,13 @@
     <sys:String x:Key="GameManagement_ConfirmationTitle">Confirmation</sys:String>
     <sys:String x:Key="GameManagement_ConfirmationMessage">Do you really want to uninstall this game?</sys:String>
     <sys:String x:Key="GameManagement_ConfirmationMessages">Do you really want to uninstall {0} game(s)?</sys:String>
+    <sys:String x:Key="GameManagement_DeleteFull">[UNINSTALL GAME] Delete entire installation directory: {0}</sys:String>
+    <sys:String x:Key="GameManagement_DeleteAction">[DELETE ACTION] {0} -&gt; folder: {1}</sys:String>
+    <sys:String x:Key="GameManagement_ConfirmSingleTarget">Delete the following target for '{0}'?&#10;&#10;{1}</sys:String>
+    <sys:String x:Key="GameManagement_SelectTargetTitle">Select what to delete</sys:String>
+    <sys:String x:Key="GameManagement_SelectTarget">Choose which element of '{0}' to delete:</sys:String>
+    <sys:String x:Key="GameManagement_ProgressTitle">Uninstalling {0} game(s)</sys:String>
+    <sys:String x:Key="GameManagement_ProgressText">Uninstalling {0}</sys:String>
+    <sys:String x:Key="GameManagement_Failed">Some items could not be deleted:</sys:String>
+    <sys:String x:Key="GameManagement_DisabledTag">[DISABLED]</sys:String>
 </ResourceDictionary>

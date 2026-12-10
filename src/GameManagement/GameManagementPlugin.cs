@@ -2,13 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using Extensions.Common;
 using JetBrains.Annotations;
 using Microsoft.Extensions.Logging;
 using Playnite.SDK;
+using Playnite.SDK.Data;
 using Playnite.SDK.Events;
 using Playnite.SDK.Models;
 using Playnite.SDK.Plugins;
@@ -109,12 +109,15 @@ public class GameManagementPlugin : GenericPlugin
 
     #region Uninstall Logic
 
+    private static readonly Guid InstallationStatusUpdaterId = Guid.Parse("ed9c467f-5ab5-478f-a09f-936146188ad0");
+
     private class UninstallPlan
     {
         public Game Game = null!;
         public UninstallTargetType TargetType;
         public string TargetPath = "";
-        public GameAction? ActionToRemove;
+        public List<int> ActionsToDisable = new();
+        public bool MarkUninstalled;
     }
 
     private enum UninstallTargetType
@@ -124,36 +127,28 @@ public class GameManagementPlugin : GenericPlugin
         Rom
     }
 
-    private List<Game> UninstallGames(GameMenuItemActionArgs args)
+    private void UninstallGames(GameMenuItemActionArgs args)
     {
         var games = args.Games;
-        if (games is null || !games.Any()) return new List<Game>();
+        if (games is null || !games.Any()) return;
 
-        var previousSelectedId = _playniteAPI.MainView.SelectedGames?.FirstOrDefault()?.Id;
-        var filteredSnapshot = _playniteAPI.MainView.FilteredGames?.Select(g => g.Id).ToList() ?? new List<Guid>();
+        // Estado da lista ANTES de qualquer alteração
+        var selectedId = _playniteAPI.MainView.SelectedGames?.FirstOrDefault()?.Id;
+        var visibleGames = (_playniteAPI.MainView.FilteredGames ?? new List<Game>())
+            .OrderBy(g => string.IsNullOrEmpty(g.SortingName) ? g.Name : g.SortingName, StringComparer.CurrentCultureIgnoreCase)
+            .Select(g => g.Id)
+            .ToList();
 
-        var title = GetLocalizedString("GameManagement_ConfirmationTitle", "Confirmation");
-        string message;
-        if (games.Count == 1)
-        {
-            message = GetLocalizedString("GameManagement_ConfirmationMessage",
-                "Do you really want to uninstall this game?");
-        }
-        else
-        {
-            var template = GetLocalizedString("GameManagement_ConfirmationMessages",
-                "Do you really want to uninstall these {0} games?");
-            message = string.Format(template, games.Count);
-        }
+        var message = games.Count == 1
+            ? GetLocalizedString("GameManagement_ConfirmationMessage", "Do you really want to uninstall this game?")
+            : string.Format(GetLocalizedString("GameManagement_ConfirmationMessages",
+                "Do you really want to uninstall these {0} games?"), games.Count);
 
-        var result = _playniteAPI.Dialogs.ShowMessage(message, title,
-            MessageBoxButton.YesNo, MessageBoxImage.Question);
+        if (_playniteAPI.Dialogs.ShowMessage(message,
+                GetLocalizedString("GameManagement_ConfirmationTitle", "Confirmation"),
+                MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
 
-        if (result != MessageBoxResult.Yes) return new List<Game>();
-
-        _logger.LogInformation("Uninstalling {Count} game(s)", games.Count);
-
-        // FASE 1: recolher decisões (diálogos na UI thread)
+        // FASE 1: recolher decisões
         var plans = new List<UninstallPlan>();
         foreach (var game in games)
         {
@@ -168,164 +163,231 @@ public class GameManagementPlugin : GenericPlugin
             }
         }
 
-        if (plans.Count == 0)
-        {
-            _logger.LogInformation("No uninstall plans to execute");
-            return new List<Game>();
-        }
+        if (plans.Count == 0) return;
 
-        // FASE 2: executar eliminações (background, sem diálogos)
-        var actuallyUninstalledGames = new List<Game>();
-        var updatedGames = new List<Game>(plans.Count);
+        var leaving = new HashSet<Guid>(plans.Where(p => p.MarkUninstalled).Select(p => p.Game.Id));
+        Guid? nextId = selectedId.HasValue && leaving.Contains(selectedId.Value)
+            ? FindNextGame(selectedId.Value, visibleGames, leaving)
+            : null;
 
-        _playniteAPI.Dialogs.ActivateGlobalProgress(progressArgs =>
+        // FASE 2: apagar e gravar jogo a jogo, para a lista atualizar logo
+        var failed = new List<string>();
+        var anyUninstalled = false;
+
+        _playniteAPI.Dialogs.ActivateGlobalProgress(progress =>
         {
-            progressArgs.ProgressMaxValue = plans.Count;
-            progressArgs.CurrentProgressValue = 0;
+            progress.ProgressMaxValue = plans.Count;
 
             foreach (var plan in plans)
             {
-                if (progressArgs.CancelToken.IsCancellationRequested)
+                if (progress.CancelToken.IsCancellationRequested) return;
+
+                progress.Text = string.Format(
+                    GetLocalizedString("GameManagement_ProgressText", "Uninstalling {0}"), plan.Game.Name);
+
+                try
                 {
-                    _logger.LogInformation("Uninstallation has been canceled");
-                    return;
+                    DeleteTarget(plan);
+                    Application.Current.Dispatcher.Invoke(() =>
+                    {
+                        // seleciona o vizinho antes de o jogo sair da lista
+                        if (plan.MarkUninstalled && nextId.HasValue) _playniteAPI.MainView.SelectGame(nextId.Value);
+                        SaveGame(plan);
+                    });
+                    anyUninstalled |= plan.MarkUninstalled;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to uninstall {Name}", plan.Game.Name);
+                    failed.Add($"{plan.Game.Name}: {ex.Message}");
                 }
 
-                progressArgs.CurrentProgressValue += 1;
-                progressArgs.Text = string.Format(
-                    GetLocalizedString("GameManagement_ProgressText", "Uninstalling {0}"),
-                    plan.Game.Name);
-
-                bool fullyUninstalled = ExecutePlan(plan);
-                if (fullyUninstalled) actuallyUninstalledGames.Add(plan.Game);
-                updatedGames.Add(plan.Game);
+                progress.CurrentProgressValue += 1;
             }
         }, new GlobalProgressOptions(
             string.Format(GetLocalizedString("GameManagement_ProgressTitle", "Uninstalling {0} games"), plans.Count),
             true));
 
-        // FASE 3: persistir alterações
-        if (updatedGames.Count > 0)
+        if (failed.Count > 0)
         {
-            _playniteAPI.Database.Games.Update(updatedGames);
-            _logger.LogInformation("Updated {Count} game(s) in database", updatedGames.Count);
+            _playniteAPI.Dialogs.ShowErrorMessage(
+                GetLocalizedString("GameManagement_Failed", "Some items could not be deleted:") +
+                "\n\n" + string.Join("\n", failed),
+                GetLocalizedString("GameManagement_ConfirmationTitle", "Confirmation"));
         }
 
-        // FASE 4: trigger ISU se houve desinstalação completa
-        if (actuallyUninstalledGames.Count > 0)
+        if (!anyUninstalled) return;
+
+        TriggerInstallationStatusUpdater();
+
+        // volta a selecionar depois de o Playnite terminar de atualizar a lista
+        if (nextId.HasValue)
         {
-            TriggerInstallationStatusUpdater();
+            Application.Current.Dispatcher.BeginInvoke(
+                new Action(() => _playniteAPI.MainView.SelectGame(nextId.Value)),
+                System.Windows.Threading.DispatcherPriority.ApplicationIdle);
         }
+    }
 
-        // FASE 5: auto-selecionar próximo jogo
-        AutoSelectNextGame(previousSelectedId, filteredSnapshot);
+    private static Guid? FindNextGame(Guid current, List<Guid> visible, HashSet<Guid> leaving)
+    {
+        var index = visible.IndexOf(current);
+        if (index < 0) return null;
 
-        return actuallyUninstalledGames;
+        var candidates = visible.Skip(index + 1).Concat(visible.Take(index).Reverse());
+        foreach (var id in candidates)
+        {
+            if (!leaving.Contains(id)) return id;
+        }
+        return null;
     }
 
     private UninstallPlan? BuildUninstallPlan(Game game)
     {
-        string? installDir = null;
-        if (game.InstallationStatus == InstallationStatus.Installed
-            && !string.IsNullOrWhiteSpace(game.InstallDirectory))
+        var installDir = ResolveInstallDir(game);
+
+        // ficheiro de cada ação do tipo "File", pelo índice da ação
+        var actionFiles = new Dictionary<int, string>();
+        for (var i = 0; i < (game.GameActions?.Count ?? 0); i++)
         {
-            try
-            {
-                var expanded = _playniteAPI.ExpandGameVariables(game, game.InstallDirectory);
-                installDir = Path.GetFullPath(expanded);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to resolve install dir {Dir} for {Name}",
-                    game.InstallDirectory, game.Name);
-            }
+            var file = ResolveActionFile(game, game.GameActions![i], installDir);
+            if (file != null) actionFiles[i] = file;
         }
 
-        var options = new List<string>();
-        var actionsByOption = new Dictionary<string, GameAction>();
-        string? uninstallOption = null;
+        var options = new Dictionary<string, UninstallPlan>();
 
-        if (installDir != null && Directory.Exists(installDir))
+        if (installDir != null && Directory.Exists(installDir) && Path.GetPathRoot(installDir)!.TrimEnd('\\') != installDir)
         {
-            uninstallOption = string.Format(
-                GetLocalizedString("GameManagement_DeleteFull",
-                    "[UNINSTALL GAME] Delete entire installation directory: {0}"),
-                installDir);
-            options.Add(uninstallOption);
-        }
-
-        foreach (var action in game.GameActions?.ToList() ?? new List<GameAction>())
-        {
-            var folder = GetFolderToDeleteFromAction(game, action);
-            if (folder == null) continue;
-
-            if (installDir != null && string.Equals(folder, installDir, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            if (!Directory.Exists(folder)) continue;
-
-            var label = string.Format(
-                GetLocalizedString("GameManagement_DeleteAction",
-                    "[DELETE ACTION] {0} -> folder: {1}"),
-                action.Name ?? "(unnamed)", folder);
-            options.Add(label);
-            actionsByOption[label] = action;
-        }
-
-        if (options.Count == 0)
-        {
-            return BuildRomPlan(game);
-        }
-
-        string? selected;
-        if (options.Count == 1)
-        {
-            var confirm = _playniteAPI.Dialogs.ShowMessage(
-                string.Format(GetLocalizedString("GameManagement_ConfirmSingleTarget",
-                    "Delete the following target for '{0}'?\n\n{1}"), game.Name, options[0]),
-                GetLocalizedString("GameManagement_ConfirmationTitle", "Confirmation"),
-                MessageBoxButton.YesNo, MessageBoxImage.Question);
-            if (confirm != MessageBoxResult.Yes) return null;
-            selected = options[0];
-        }
-        else
-        {
-            selected = ShowSelectionDialog(
-                GetLocalizedString("GameManagement_SelectTargetTitle", "Select what to delete"),
-                string.Format(GetLocalizedString("GameManagement_SelectTarget",
-                    "Choose which element of '{0}' to delete:"), game.Name),
-                options);
-
-            if (string.IsNullOrEmpty(selected))
-                return null;
-        }
-
-        if (selected == uninstallOption)
-        {
-            return new UninstallPlan
+            var label = string.Format(GetLocalizedString("GameManagement_DeleteFull",
+                "[UNINSTALL GAME] Delete entire installation directory: {0}"), installDir);
+            options[label] = new UninstallPlan
             {
                 Game = game,
                 TargetType = UninstallTargetType.InstallDirectory,
-                TargetPath = installDir!
+                TargetPath = installDir,
+                MarkUninstalled = true
             };
         }
 
-        if (string.IsNullOrEmpty(selected))
-            return null;
-
-        if (!actionsByOption.TryGetValue(selected!, out var actionToDelete))
-            return null;
-
-        var folderToDelete = GetFolderToDeleteFromAction(game, actionToDelete);
-        if (folderToDelete == null) return null;
-
-        return new UninstallPlan
+        // opções por ação: só quando há mais de uma, ou quando não há pasta de instalação
+        if (actionFiles.Count > 1 || installDir == null)
         {
-            Game = game,
-            TargetType = UninstallTargetType.ActionFolder,
-            TargetPath = folderToDelete,
-            ActionToRemove = actionToDelete
+            var folders = actionFiles.Values
+                .Select(f => Path.GetDirectoryName(f)!)
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var folder in folders)
+            {
+                if (!IsSafeActionFolder(folder, installDir)) continue;
+
+                // todas as ações cujo ficheiro vai desaparecer com esta pasta
+                var affected = actionFiles.Where(a => IsSameOrInside(a.Value, folder)).Select(a => a.Key).ToList();
+                var names = string.Join(", ", affected.Select(i => game.GameActions![i].Name ?? "(unnamed)"));
+                var label = string.Format(GetLocalizedString("GameManagement_DeleteAction",
+                    "[DELETE ACTION] {0} -> folder: {1}"), names, folder);
+
+                var othersRemain = actionFiles.Keys.Except(affected).Any() || (game.Roms?.Any() ?? false);
+                options[label] = new UninstallPlan
+                {
+                    Game = game,
+                    TargetType = UninstallTargetType.ActionFolder,
+                    TargetPath = folder,
+                    ActionsToDisable = affected,
+                    // sem pasta principal e sem mais nada: o jogo deixa de estar instalado
+                    MarkUninstalled = installDir == null && !othersRemain
+                };
+            }
+        }
+
+        if (options.Count == 0) return BuildRomPlan(game);
+
+        if (options.Count == 1)
+        {
+            var only = options.First();
+            var confirm = _playniteAPI.Dialogs.ShowMessage(
+                string.Format(GetLocalizedString("GameManagement_ConfirmSingleTarget",
+                    "Delete the following target for '{0}'?\n\n{1}"), game.Name, only.Key),
+                GetLocalizedString("GameManagement_ConfirmationTitle", "Confirmation"),
+                MessageBoxButton.YesNo, MessageBoxImage.Question);
+            return confirm == MessageBoxResult.Yes ? only.Value : null;
+        }
+
+        var selected = ShowSelectionDialog(
+            GetLocalizedString("GameManagement_SelectTargetTitle", "Select what to delete"),
+            string.Format(GetLocalizedString("GameManagement_SelectTarget",
+                "Choose which element of '{0}' to delete:"), game.Name),
+            options.Keys.ToList());
+
+        return selected != null && options.TryGetValue(selected, out var plan) ? plan : null;
+    }
+
+    private string? ResolveInstallDir(Game game)
+    {
+        if (string.IsNullOrWhiteSpace(game.InstallDirectory)) return null;
+
+        try
+        {
+            var expanded = _playniteAPI.ExpandGameVariables(game, game.InstallDirectory);
+            return Path.IsPathRooted(expanded) ? Path.GetFullPath(expanded).TrimEnd('\\', '/') : null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to resolve install dir for {Name}", game.Name);
+            return null;
+        }
+    }
+
+    private string? ResolveActionFile(Game game, GameAction action, string? installDir)
+    {
+        if (action.Type != GameActionType.File || string.IsNullOrWhiteSpace(action.Path)) return null;
+
+        try
+        {
+            var path = _playniteAPI.ExpandGameVariables(game, action.Path).Trim('"');
+            if (!Path.IsPathRooted(path))
+            {
+                if (installDir == null) return null;
+                path = Path.Combine(installDir, path);
+            }
+
+            var full = Path.GetFullPath(path);
+            return File.Exists(full) ? full : null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to resolve action path {Path} for {Game}", action.Path, game.Name);
+            return null;
+        }
+    }
+
+    private static bool IsSameOrInside(string path, string folder)
+    {
+        var parent = folder.TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        return (path.TrimEnd('\\', '/') + Path.DirectorySeparatorChar).StartsWith(parent, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // impede apagar a pasta principal (ou uma acima dela), a raiz de um disco ou pastas do sistema
+    private bool IsSafeActionFolder(string folder, string? installDir)
+    {
+        if (string.Equals(folder.TrimEnd('\\'), Path.GetPathRoot(folder)!.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (installDir != null && IsSameOrInside(installDir, folder)) return false;
+
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (!string.IsNullOrEmpty(windows) && IsSameOrInside(folder, windows)) return false;
+
+        var protectedFolders = new[]
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            _playniteAPI.Paths.ApplicationPath
         };
+
+        return !protectedFolders.Any(p => !string.IsNullOrEmpty(p) && IsSameOrInside(p, folder));
     }
 
     private UninstallPlan? BuildRomPlan(Game game)
@@ -335,15 +397,15 @@ public class GameManagementPlugin : GenericPlugin
 
         try
         {
-            var expanded = _playniteAPI.ExpandGameVariables(game, romPath);
-            var full = Path.GetFullPath(expanded);
+            var full = Path.GetFullPath(_playniteAPI.ExpandGameVariables(game, romPath));
             if (!File.Exists(full)) return null;
 
             return new UninstallPlan
             {
                 Game = game,
                 TargetType = UninstallTargetType.Rom,
-                TargetPath = full
+                TargetPath = full,
+                MarkUninstalled = true
             };
         }
         catch (Exception ex)
@@ -353,67 +415,52 @@ public class GameManagementPlugin : GenericPlugin
         }
     }
 
-    private bool ExecutePlan(UninstallPlan plan)
+    private void DeleteTarget(UninstallPlan plan)
     {
-        try
+        if (plan.TargetType == UninstallTargetType.Rom)
         {
-            switch (plan.TargetType)
-            {
-                case UninstallTargetType.InstallDirectory:
-                    Directory.Delete(plan.TargetPath, true);
-                    plan.Game.IsInstalled = false;
-                    _logger.LogInformation("Uninstalled {Name} from {Path}", plan.Game.Name, plan.TargetPath);
-                    return true;
-
-                case UninstallTargetType.ActionFolder:
-                    if (!string.IsNullOrEmpty(plan.TargetPath) && Directory.Exists(plan.TargetPath))
-                        Directory.Delete(plan.TargetPath, true);
-
-                    if (plan.ActionToRemove != null && plan.Game.GameActions != null)
-                        plan.Game.GameActions.Remove(plan.ActionToRemove);
-
-                    _logger.LogInformation("Deleted action folder {Folder} for {Name}",
-                        plan.TargetPath, plan.Game.Name);
-                    return false;
-
-                case UninstallTargetType.Rom:
-                    File.Delete(plan.TargetPath);
-                    plan.Game.IsInstalled = false;
-                    _logger.LogInformation("Deleted ROM {Path} for {Name}", plan.TargetPath, plan.Game.Name);
-                    return true;
-            }
+            File.Delete(plan.TargetPath);
         }
-        catch (Exception ex)
+        else
         {
-            _logger.LogError(ex, "Failed to execute uninstall plan for {Name}", plan.Game.Name);
+            DeleteDirectory(new DirectoryInfo(plan.TargetPath));
         }
-        return false;
+        _logger.LogInformation("Deleted {Path} for {Name}", plan.TargetPath, plan.Game.Name);
     }
 
-    private string? GetFolderToDeleteFromAction(Game game, GameAction action)
+    // remove também ficheiros "só de leitura" e não entra em atalhos/junções
+    private static void DeleteDirectory(DirectoryInfo directory)
     {
-        if (action.Type != GameActionType.File) return null;
-        if (string.IsNullOrWhiteSpace(action.Path)) return null;
-
-        try
+        if ((directory.Attributes & FileAttributes.ReparsePoint) == 0)
         {
-            var expanded = _playniteAPI.ExpandGameVariables(game, action.Path);
-            if (string.IsNullOrWhiteSpace(expanded)) return null;
-
-            var fullPath = Path.GetFullPath(expanded);
-
-            if (File.Exists(fullPath))
-                return Path.GetDirectoryName(fullPath);
-
-            if (Directory.Exists(fullPath))
-                return fullPath;
+            foreach (var file in directory.GetFiles())
+            {
+                file.Attributes = FileAttributes.Normal;
+                file.Delete();
+            }
+            foreach (var child in directory.GetDirectories()) DeleteDirectory(child);
+            directory.Attributes = FileAttributes.Directory;
         }
-        catch (Exception ex)
+        directory.Delete();
+    }
+
+    private void SaveGame(UninstallPlan plan)
+    {
+        // gravar uma cópia permite ao Playnite detetar o que mudou e refiltrar a lista
+        var game = Serialization.GetClone(_playniteAPI.Database.Games.Get(plan.Game.Id));
+
+        if (plan.MarkUninstalled) game.IsInstalled = false;
+
+        // o Playnite não tem "ação desativada": deixa de ser ação de jogo e fica marcada no nome
+        var tag = GetLocalizedString("GameManagement_DisabledTag", "[DISABLED]");
+        foreach (var index in plan.ActionsToDisable)
         {
-            _logger.LogWarning(ex, "Failed to resolve action path {Path} for {Game}",
-                action.Path, game.Name);
+            var action = game.GameActions[index];
+            action.IsPlayAction = false;
+            if (action.Name?.StartsWith(tag) != true) action.Name = $"{tag} {action.Name}".Trim();
         }
-        return null;
+
+        _playniteAPI.Database.Games.Update(game);
     }
 
     private string? ShowSelectionDialog(string title, string message, List<string> options)
@@ -454,7 +501,7 @@ public class GameManagementPlugin : GenericPlugin
 
             var listBox = new ListBox { Margin = new Thickness(10) };
             foreach (var opt in options) listBox.Items.Add(opt);
-            listBox.SelectedIndex = 0;
+            listBox.SelectedIndex = -1;
             Grid.SetRow(listBox, 1);
             grid.Children.Add(listBox);
 
@@ -499,128 +546,30 @@ public class GameManagementPlugin : GenericPlugin
         return result;
     }
 
+    // executa o item de menu "verificar estado de instalação" do Installation Status Updater
     private void TriggerInstallationStatusUpdater()
     {
         try
         {
-            var isu = _playniteAPI.Addons?.Plugins?.FirstOrDefault(p =>
-            {
-                var typeName = p.GetType().Name ?? string.Empty;
-                var assemblyName = p.GetType().Assembly.GetName().Name ?? string.Empty;
+            var isu = _playniteAPI.Addons.Plugins.FirstOrDefault(p => p.Id == InstallationStatusUpdaterId);
+            if (isu == null) return;
 
-                return typeName.IndexOf("InstallationStatusUpdater", StringComparison.OrdinalIgnoreCase) >= 0
-                    || assemblyName.IndexOf("InstallationStatusUpdater", StringComparison.OrdinalIgnoreCase) >= 0;
-            });
+            var description = ResourceProvider.GetString("LOCInstallation_Status_Updater_MenuItemStatusUpdaterDescription");
+            var item = isu.GetMainMenuItems(new GetMainMenuItemsArgs())
+                .FirstOrDefault(i => i.Description == description);
 
-            if (isu == null)
+            if (item == null)
             {
-                _logger.LogDebug("Installation Status Updater not installed – skipping");
+                _logger.LogWarning("Installation Status Updater menu item not found");
                 return;
             }
 
-            _logger.LogInformation("Triggering Installation Status Updater…");
-
-            var type = isu.GetType();
-            var candidates = new[]
-            {
-                "UpdateAllGames", "UpdateStatusAllGames", "UpdateAllGamesStatus",
-                "CheckAllGames", "UpdateAll", "CheckAll",
-                "UpdateInstallationStatusAllGames", "UpdateAllInstallationStatuses",
-                "UpdateInstallationStatus", "CheckInstallationStatus",
-            };
-
-            foreach (var name in candidates)
-            {
-                try
-                {
-                    var method = type.GetMethod(name,
-                        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance,
-                        null, Type.EmptyTypes, null);
-                    if (method != null)
-                    {
-                        method.Invoke(isu, null);
-                        _logger.LogInformation("Called {Method} on Installation Status Updater", name);
-                        return;
-                    }
-                }
-                catch
-                {
-                }
-            }
-
-            _logger.LogWarning("No suitable update method found on Installation Status Updater");
+            item.Action(new MainMenuItemActionArgs());
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to trigger Installation Status Updater");
         }
-    }
-
-    private void AutoSelectNextGame(Guid? previousSelectedId, List<Guid> filteredSnapshot)
-    {
-        var app = Application.Current;
-        if (app?.Dispatcher == null) return;
-
-        var timer = new System.Windows.Threading.DispatcherTimer
-        {
-            Interval = TimeSpan.FromMilliseconds(500)
-        };
-
-        timer.Tick += (s, e) =>
-        {
-            timer.Stop();
-            try
-            {
-                var installed = _playniteAPI.Database.Games
-                    .Where(g => g.IsInstalled)
-                    .ToList();
-                if (installed.Count == 0) return;
-
-                var installedIds = installed.Select(g => g.Id).ToHashSet();
-                Guid? toSelect = null;
-
-                if (previousSelectedId.HasValue && filteredSnapshot.Count > 0)
-                {
-                    var idx = filteredSnapshot.IndexOf(previousSelectedId.Value);
-                    if (idx >= 0)
-                    {
-                        for (int i = idx + 1; i < filteredSnapshot.Count; i++)
-                        {
-                            if (installedIds.Contains(filteredSnapshot[i]))
-                            {
-                                toSelect = filteredSnapshot[i];
-                                break;
-                            }
-                        }
-                        if (!toSelect.HasValue)
-                        {
-                            for (int i = idx - 1; i >= 0; i--)
-                            {
-                                if (installedIds.Contains(filteredSnapshot[i]))
-                                {
-                                    toSelect = filteredSnapshot[i];
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                toSelect ??= installed.FirstOrDefault()?.Id;
-
-                if (toSelect.HasValue)
-                {
-                    _playniteAPI.MainView.SelectGame(toSelect.Value);
-                    _logger.LogInformation("Auto-selected next game after uninstall");
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to auto-select next game");
-            }
-        };
-
-        timer.Start();
     }
 
     #endregion
